@@ -1,0 +1,6 @@
+/theme-compressor
+/ThemeCompressor.exe
+/ThemeCompressor.app/
+/dist/
+/*.zip
+.DS_Store
