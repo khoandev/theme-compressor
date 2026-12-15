@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"image"
+	"image/color"
 	"image/gif"
 	"image/jpeg"
 	"image/png"
@@ -14,17 +16,56 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/HugoSmits86/nativewebp"
+	"github.com/WKBae/go-imagequant"
 	"github.com/disintegration/imaging"
+	"github.com/nickalie/go-mozjpegbin"
 	"golang.org/x/image/bmp"
 	"golang.org/x/image/tiff"
 	"golang.org/x/image/webp"
 )
 
-// jpegQuality is the balanced re-encode quality used for photographic JPEG data.
-const jpegQuality = 82
+// Level selects how aggressively the images are re-encoded.
+type Level string
+
+const (
+	// LevelHighQuality keeps the most detail.
+	LevelHighQuality Level = "high"
+	// LevelBalanced is the default quality/size trade-off.
+	LevelBalanced Level = "balanced"
+	// LevelStrong produces the smallest files.
+	LevelStrong Level = "strong"
+	// LevelLossless never throws a pixel away; JPEG data stays untouched
+	// because re-encoding it is lossy by nature.
+	LevelLossless Level = "lossless"
+)
+
+// settings holds the encoder knobs of one level.
+type settings struct {
+	jpegQuality   int // 0 disables lossy JPEG re-encoding
+	pngMinQuality int // libimagequant quality floor; 0 disables quantisation
+	pngMaxQuality int
+	pngDither     float32
+}
+
+// levels maps each level to its encoder settings.
+var levels = map[Level]settings{
+	LevelHighQuality: {jpegQuality: 92, pngMinQuality: 85, pngMaxQuality: 100, pngDither: 1},
+	LevelBalanced:    {jpegQuality: 82, pngMinQuality: 70, pngMaxQuality: 95, pngDither: 0.8},
+	LevelStrong:      {jpegQuality: 72, pngMinQuality: 50, pngMaxQuality: 85, pngDither: 0.5},
+	LevelLossless:    {},
+}
+
+// imagequantSpeed trades quantisation time for palette quality: 1 is the
+// slowest and best, 10 the fastest and worst.
+const imagequantSpeed = 4
+
+// cjpegEnv names a directory holding a cjpeg binary; it overrides the binary
+// shipped next to the executable, which is how release builds find mozjpeg.
+const cjpegEnv = "THEME_COMPRESSOR_CJPEG"
 
 // imageExtensions lists the formats the compressor decodes and re-encodes.
 var imageExtensions = map[string]bool{
@@ -70,8 +111,13 @@ type entry struct {
 // processed archive entry with done 1..total and current = path relative to
 // srcDir ("." for the root). It may be nil and is called from the caller's
 // goroutine.
-func CompressFolder(srcDir, destZip string, progress func(done, total int, current string)) (Result, error) {
+func CompressFolder(srcDir, destZip string, level Level, progress func(done, total int, current string)) (Result, error) {
 	var res Result
+
+	cfg, ok := levels[level]
+	if !ok {
+		return res, fmt.Errorf("compressor: unknown compression level %q", level)
+	}
 
 	absSrc, err := filepath.Abs(filepath.Clean(srcDir))
 	if err != nil {
@@ -104,9 +150,9 @@ func CompressFolder(srcDir, destZip string, progress func(done, total int, curre
 	if err != nil {
 		return res, fmt.Errorf("compressor: create archive %q: %w", destZip, err)
 	}
-	ok := false
+	written := false
 	defer func() {
-		if !ok {
+		if !written {
 			f.Close()
 			os.Remove(destZip)
 		}
@@ -118,7 +164,7 @@ func CompressFolder(srcDir, destZip string, progress func(done, total int, curre
 		progress(0, total, "")
 	}
 	for i, e := range entries {
-		if err := writeEntry(zw, rootName, e, &res); err != nil {
+		if err := writeEntry(zw, rootName, e, cfg, &res); err != nil {
 			zw.Close()
 			return res, err
 		}
@@ -132,7 +178,7 @@ func CompressFolder(srcDir, destZip string, progress func(done, total int, curre
 	if err := f.Close(); err != nil {
 		return res, fmt.Errorf("compressor: close archive %q: %w", destZip, err)
 	}
-	ok = true
+	written = true
 
 	stat, err := os.Stat(destZip)
 	if err != nil {
@@ -166,7 +212,7 @@ func scan(root string) ([]entry, error) {
 	return entries, nil
 }
 
-func writeEntry(zw *zip.Writer, rootName string, e entry, res *Result) error {
+func writeEntry(zw *zip.Writer, rootName string, e entry, cfg settings, res *Result) error {
 	name := rootName
 	if e.rel != "." {
 		name = rootName + "/" + e.rel
@@ -184,7 +230,7 @@ func writeEntry(zw *zip.Writer, rootName string, e entry, res *Result) error {
 		res.Symlinks++
 		return writeBytesEntry(zw, name, e.info, zip.Store, []byte(target))
 	case mode.IsRegular() && imageExtensions[strings.ToLower(filepath.Ext(e.abs))]:
-		return writeImage(zw, name, e.abs, e.info, res)
+		return writeImage(zw, name, e.abs, e.info, cfg, res)
 	case mode.IsRegular():
 		res.FilesCopied++
 		return writeFile(zw, name, e.abs)
@@ -249,7 +295,7 @@ func writeFile(zw *zip.Writer, name, abs string) error {
 
 // writeImage re-encodes a supported image and falls back to the original bytes
 // whenever the new encoding is not strictly smaller or fails.
-func writeImage(zw *zip.Writer, name, abs string, info fs.FileInfo, res *Result) error {
+func writeImage(zw *zip.Writer, name, abs string, info fs.FileInfo, cfg settings, res *Result) error {
 	orig, err := os.ReadFile(abs)
 	if err != nil {
 		return fmt.Errorf("compressor: read image %q: %w", abs, err)
@@ -257,7 +303,7 @@ func writeImage(zw *zip.Writer, name, abs string, info fs.FileInfo, res *Result)
 	res.ImageBytesBefore += int64(len(orig))
 
 	payload := orig
-	encoded, reencoded, valid := encodeImage(orig, strings.ToLower(filepath.Ext(abs)))
+	encoded, reencoded, valid := encodeImage(orig, strings.ToLower(filepath.Ext(abs)), cfg)
 	switch {
 	case !valid:
 		res.ImagesInvalid++
@@ -272,11 +318,11 @@ func writeImage(zw *zip.Writer, name, abs string, info fs.FileInfo, res *Result)
 	return writeBytesEntry(zw, name, info, zip.Store, payload)
 }
 
-// encodeImage re-encodes an image with the balanced settings of its own format.
+// encodeImage re-encodes an image with the settings of its format and level.
 // reencoded reports whether payload holds a fresh encoding; valid reports
 // whether the source decoded at all. Formats whose encoders cannot beat the
 // source (or would lose data) are validated and left with their original bytes.
-func encodeImage(data []byte, ext string) (payload []byte, reencoded, valid bool) {
+func encodeImage(data []byte, ext string, cfg settings) (payload []byte, reencoded, valid bool) {
 	var buf bytes.Buffer
 	src := bytes.NewReader(data)
 
@@ -287,7 +333,11 @@ func encodeImage(data []byte, ext string) (payload []byte, reencoded, valid bool
 		if err != nil {
 			return nil, false, false
 		}
-		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: jpegQuality}); err != nil {
+		if cfg.jpegQuality == 0 {
+			// Lossless level: a JPEG re-encode cannot return the same pixels.
+			return nil, false, true
+		}
+		if err := encodeJPEG(&buf, img, cfg.jpegQuality); err != nil {
 			return nil, false, false
 		}
 
@@ -297,7 +347,7 @@ func encodeImage(data []byte, ext string) (payload []byte, reencoded, valid bool
 			return nil, false, false
 		}
 		enc := png.Encoder{CompressionLevel: png.BestCompression}
-		if err := enc.Encode(&buf, img); err != nil {
+		if err := enc.Encode(&buf, pngTarget(img, cfg)); err != nil {
 			return nil, false, false
 		}
 
@@ -353,6 +403,96 @@ func encodeImage(data []byte, ext string) (payload []byte, reencoded, valid bool
 	}
 
 	return buf.Bytes(), true, true
+}
+
+// pngTarget picks the smallest representation the level allows: an exact
+// palette when the image has at most 256 colours, a libimagequant palette when
+// quantisation still reaches the level's quality floor, and the decoded image
+// itself otherwise.
+func pngTarget(img image.Image, cfg settings) image.Image {
+	if _, ok := img.(*image.Paletted); ok {
+		return img
+	}
+	if paletted, ok := pngPaletted(img); ok {
+		return paletted
+	}
+	if cfg.pngMinQuality == 0 {
+		return img
+	}
+	opts := imagequant.Options{
+		MinQuality:     cfg.pngMinQuality,
+		MaxQuality:     cfg.pngMaxQuality,
+		Speed:          imagequantSpeed,
+		DitheringLevel: cfg.pngDither,
+	}
+	quantised, err := imagequant.Quantize(img, &opts)
+	if err != nil {
+		return img
+	}
+	return quantised
+}
+
+// encodeJPEG writes a JPEG with mozjpeg's cjpeg when a binary is available and
+// falls back to the standard library encoder otherwise.
+func encodeJPEG(buf *bytes.Buffer, img image.Image, quality int) error {
+	mozjpegbin.Dest(cjpegDir())
+	opts := mozjpegbin.Options{Quality: uint(quality), Optimize: true}
+	if err := mozjpegbin.Encode(buf, img, &opts); err == nil {
+		return nil
+	}
+	buf.Reset()
+	return jpeg.Encode(buf, img, &jpeg.Options{Quality: quality})
+}
+
+// cjpegDir reports the directory that holds a bundled cjpeg binary, or "" when
+// the binary has to come from PATH.
+func cjpegDir() string {
+	if dir := os.Getenv(cjpegEnv); dir != "" {
+		return dir
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	dir := filepath.Dir(exe)
+	name := "cjpeg"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+		return dir
+	}
+	return ""
+}
+
+// pngPaletted converts img to indexed colour when it holds at most 256 distinct
+// colours. A palette stores 8-bit channels, so 16-bit sources are skipped.
+func pngPaletted(img image.Image) (*image.Paletted, bool) {
+	switch img.(type) {
+	case *image.Gray16, *image.RGBA64, *image.NRGBA64:
+		return nil, false
+	}
+
+	bounds := img.Bounds()
+	paletted := image.NewPaletted(bounds, make(color.Palette, 0, 256))
+	index := make(map[uint32]uint8, 256)
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		for x := bounds.Min.X; x < bounds.Max.X; x++ {
+			c := color.NRGBAModel.Convert(img.At(x, y)).(color.NRGBA)
+			key := uint32(c.R)<<24 | uint32(c.G)<<16 | uint32(c.B)<<8 | uint32(c.A)
+			i, seen := index[key]
+			if !seen {
+				if len(paletted.Palette) == 256 {
+					return nil, false
+				}
+				i = uint8(len(paletted.Palette))
+				index[key] = i
+				paletted.Palette = append(paletted.Palette, c)
+			}
+			paletted.SetColorIndex(x, y, i)
+		}
+	}
+	return paletted, true
 }
 
 // tiffPageCount reports how many IFDs (pages) a TIFF file declares, or 0 when

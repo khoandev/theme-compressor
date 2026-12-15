@@ -20,18 +20,48 @@ import (
 const (
 	appID       = "io.github.khoandev.themecompressor"
 	windowTitle = "Theme Compressor"
+
+	levelPreference = "compressionLevel"
 )
+
+// levelChoice pairs a compressor level with the text shown in the select box.
+type levelChoice struct {
+	level compressor.Level
+	label string
+	hint  string
+}
+
+var levelChoices = []levelChoice{
+	{compressor.LevelHighQuality, "Chất lượng cao", "Giữ nhiều chi tiết nhất, tệp lớn hơn."},
+	{compressor.LevelBalanced, "Cân bằng (khuyên dùng)", "Cân bằng giữa chất lượng và dung lượng."},
+	{compressor.LevelStrong, "Nén mạnh", "Tệp nhỏ nhất, chấp nhận mất chi tiết."},
+	{compressor.LevelLossless, "Lossless", "Không mất dữ liệu: JPEG giữ nguyên, PNG chỉ nén không mất mát."},
+}
+
+func levelByKey(key string) levelChoice {
+	choice := levelChoices[1]
+	for _, c := range levelChoices {
+		if string(c.level) == key {
+			choice = c
+		}
+	}
+	return choice
+}
 
 type compressorUI struct {
 	win     fyne.Window
+	prefs   fyne.Preferences
 	content fyne.CanvasObject
 
 	folder  string
 	tempZip string
 	running bool
 	saving  bool
+	level   compressor.Level
 
 	folderLabel  *widget.Label
+	levelSelect  *widget.Select
+	levelHint    *widget.Label
 	browseButton *widget.Button
 	startButton  *widget.Button
 	saveButton   *widget.Button
@@ -42,7 +72,7 @@ type compressorUI struct {
 
 func run(a fyne.App) {
 	win := a.NewWindow(windowTitle)
-	u := newCompressorUI(win)
+	u := newCompressorUI(win, a.Preferences())
 	win.SetContent(u.content)
 	win.Resize(fyne.NewSize(760, 620))
 	win.CenterOnScreen()
@@ -53,8 +83,8 @@ func run(a fyne.App) {
 	win.ShowAndRun()
 }
 
-func newCompressorUI(win fyne.Window) *compressorUI {
-	u := &compressorUI{win: win}
+func newCompressorUI(win fyne.Window, prefs fyne.Preferences) *compressorUI {
+	u := &compressorUI{win: win, prefs: prefs}
 
 	title := widget.NewLabelWithStyle("Nén ảnh trong thư mục", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 
@@ -67,7 +97,30 @@ func newCompressorUI(win fyne.Window) *compressorUI {
 	u.browseButton = widget.NewButton("Chọn thư mục", u.onBrowse)
 	folderRow := container.NewBorder(nil, nil, nil, u.browseButton, u.folderLabel)
 
-	note := widget.NewLabel("Tự động cân bằng mức nén riêng cho từng định dạng: JPEG, PNG, WebP, GIF, TIFF, BMP. Định dạng khác và tệp không phải ảnh được giữ nguyên.")
+	choice := levelByKey(prefs.StringWithFallback(levelPreference, string(compressor.LevelBalanced)))
+	u.level = choice.level
+
+	labels := make([]string, 0, len(levelChoices))
+	for _, c := range levelChoices {
+		labels = append(labels, c.label)
+	}
+	u.levelSelect = widget.NewSelect(labels, nil)
+	// Selecting before wiring OnChanged keeps the stored value from being
+	// rewritten on start-up.
+	u.levelSelect.SetSelected(choice.label)
+
+	u.levelHint = widget.NewLabel(choice.hint)
+	u.levelHint.Wrapping = fyne.TextWrapWord
+	u.levelSelect.OnChanged = u.onLevelChanged
+
+	levelRow := container.NewBorder(nil, nil, nil, nil, u.levelSelect)
+	levelBox := container.NewVBox(
+		widget.NewLabelWithStyle("Mức độ nén", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		levelRow,
+		u.levelHint,
+	)
+
+	note := widget.NewLabel("JPEG, PNG, WebP, GIF, TIFF và BMP được nén lại bằng bộ mã hoá tốt nhất; định dạng khác và tệp không phải ảnh giữ nguyên. Ảnh nào nén xong không nhỏ hơn sẽ giữ bản gốc.")
 	note.Wrapping = fyne.TextWrapWord
 
 	u.startButton = widget.NewButton("Bắt đầu nén", u.onStart)
@@ -87,6 +140,7 @@ func newCompressorUI(win fyne.Window) *compressorUI {
 		help,
 		folderRow,
 		widget.NewSeparator(),
+		levelBox,
 		note,
 		widget.NewSeparator(),
 		u.startButton,
@@ -100,14 +154,28 @@ func newCompressorUI(win fyne.Window) *compressorUI {
 	return u
 }
 
+// onLevelChanged stores the chosen level and updates its explanation.
+func (u *compressorUI) onLevelChanged(label string) {
+	for _, c := range levelChoices {
+		if c.label == label {
+			u.level = c.level
+			u.levelHint.SetText(c.hint)
+			u.prefs.SetString(levelPreference, string(c.level))
+			return
+		}
+	}
+}
+
 // refreshControls derives every control state from the current machine state.
 func (u *compressorUI) refreshControls() {
 	busy := u.running || u.saving
 
 	if busy {
 		u.browseButton.Disable()
+		u.levelSelect.Disable()
 	} else {
 		u.browseButton.Enable()
+		u.levelSelect.Enable()
 	}
 
 	if !busy && u.folder != "" {
@@ -189,6 +257,7 @@ func (u *compressorUI) onStart() {
 	tmp.Close()
 
 	folder := u.folder
+	level := u.level
 	u.tempZip = ""
 	u.running = true
 	u.refreshControls()
@@ -197,7 +266,7 @@ func (u *compressorUI) onStart() {
 	u.progress.SetValue(0)
 
 	go func() {
-		res, runErr := compressor.CompressFolder(folder, tempPath, func(done, total int, current string) {
+		res, runErr := compressor.CompressFolder(folder, tempPath, level, func(done, total int, current string) {
 			fyne.Do(func() {
 				if total > 0 {
 					u.progress.SetValue(float64(done) / float64(total))

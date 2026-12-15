@@ -21,6 +21,8 @@ import (
 	"github.com/HugoSmits86/nativewebp"
 	"golang.org/x/image/bmp"
 	"golang.org/x/image/tiff"
+
+	"github.com/khoandev/theme-compressor/internal/compressor"
 )
 
 // TestSmokeUI drives the real widget tree through Fyne's software renderer: it
@@ -36,7 +38,7 @@ func TestSmokeUI(t *testing.T) {
 	defer win.Close()
 	win.Resize(fyne.NewSize(760, 620))
 
-	u := newCompressorUI(win)
+	u := newCompressorUI(win, a.Preferences())
 	win.SetContent(u.content)
 	u.content.Refresh()
 
@@ -58,6 +60,24 @@ func TestSmokeUI(t *testing.T) {
 	}
 
 	capture("tc-initial.png")
+
+	if got := len(u.levelSelect.Options); got != len(levelChoices) {
+		t.Errorf("level select has %d options, want %d", got, len(levelChoices))
+	}
+	if u.level != compressor.LevelBalanced {
+		t.Errorf("default level = %q, want %q", u.level, compressor.LevelBalanced)
+	}
+	u.levelSelect.SetSelected(levelChoices[2].label)
+	if u.level != compressor.LevelStrong {
+		t.Fatalf("level after selecting %q = %q", levelChoices[2].label, u.level)
+	}
+	if got := a.Preferences().String(levelPreference); got != string(compressor.LevelStrong) {
+		t.Errorf("stored preference = %q, want %q", got, compressor.LevelStrong)
+	}
+	u.levelSelect.SetSelected(levelChoices[1].label)
+	if got := a.Preferences().String(levelPreference); got != string(compressor.LevelBalanced) {
+		t.Errorf("stored preference = %q, want %q", got, compressor.LevelBalanced)
+	}
 
 	if !u.startButton.Disabled() {
 		t.Error("start button enabled before a folder is selected")

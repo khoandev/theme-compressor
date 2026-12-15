@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -51,6 +52,23 @@ func noiseImage(w, h int) *image.RGBA {
 }
 
 // gradientImage builds a deterministic opaque image with smooth colour changes.
+// fourColourImage builds flat artwork: four colours plus a transparent tile.
+func fourColourImage(w, h int) *image.NRGBA {
+	palette := []color.NRGBA{
+		{R: 255, A: 255},
+		{G: 255, A: 255},
+		{B: 255, A: 255},
+		{A: 0},
+	}
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			img.SetNRGBA(x, y, palette[(x/8+y/8)%len(palette)])
+		}
+	}
+	return img
+}
+
 func gradientImage(w, h int) *image.RGBA {
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	for y := range h {
@@ -230,7 +248,7 @@ func samePixels(a, b image.Image) bool {
 func TestCompressFolderPreservesTree(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "Theme")
 	mustWrite(t, filepath.Join(root, "photo.jpg"), jpegBytes(t, noiseImage(160, 160), 100))
-	mustWrite(t, filepath.Join(root, "logos", "logo.png"), pngBytes(t, gradientImage(96, 96), png.DefaultCompression))
+	mustWrite(t, filepath.Join(root, "logos", "logo.png"), pngBytes(t, fourColourImage(96, 96), png.DefaultCompression))
 	mustWrite(t, filepath.Join(root, "scans", "page.tiff"), tiffBytes(t, gradientImage(400, 400)))
 	mustWrite(t, filepath.Join(root, "anim.gif"), gifBytes(t, palettedFrame(24, 24, 0), palettedFrame(24, 24, 200)))
 	mustWrite(t, filepath.Join(root, "still.gif"), gifBytes(t, palettedFrame(16, 16, 40)))
@@ -242,7 +260,7 @@ func TestCompressFolderPreservesTree(t *testing.T) {
 
 	before := treeSnapshot(t, root)
 	zipPath := filepath.Join(t.TempDir(), "out.zip")
-	res, err := CompressFolder(root, zipPath, nil)
+	res, err := CompressFolder(root, zipPath, LevelBalanced, nil)
 	if err != nil {
 		t.Fatalf("CompressFolder: %v", err)
 	}
@@ -328,7 +346,7 @@ func TestJPEGRecompressesSmaller(t *testing.T) {
 	mustWrite(t, filepath.Join(root, "big.jpg"), orig)
 
 	zipPath := filepath.Join(t.TempDir(), "out.zip")
-	res, err := CompressFolder(root, zipPath, nil)
+	res, err := CompressFolder(root, zipPath, LevelBalanced, nil)
 	if err != nil {
 		t.Fatalf("CompressFolder: %v", err)
 	}
@@ -358,7 +376,7 @@ func TestPNGLossless(t *testing.T) {
 	mustWrite(t, filepath.Join(root, "art.png"), pngBytes(t, src, png.DefaultCompression))
 
 	zipPath := filepath.Join(t.TempDir(), "out.zip")
-	res, err := CompressFolder(root, zipPath, nil)
+	res, err := CompressFolder(root, zipPath, LevelLossless, nil)
 	if err != nil {
 		t.Fatalf("CompressFolder: %v", err)
 	}
@@ -376,13 +394,162 @@ func TestPNGLossless(t *testing.T) {
 	}
 }
 
+func TestPNGLowColourBecomesIndexed(t *testing.T) {
+	// Four-colour artwork: indexed PNG data should beat any truecolour encoding.
+	src := fourColourImage(96, 96)
+	orig := pngBytes(t, src, png.DefaultCompression)
+
+	root := filepath.Join(t.TempDir(), "art")
+	mustWrite(t, filepath.Join(root, "badge.png"), orig)
+	zipPath := filepath.Join(t.TempDir(), "out.zip")
+	res, err := CompressFolder(root, zipPath, LevelBalanced, nil)
+	if err != nil {
+		t.Fatalf("CompressFolder: %v", err)
+	}
+	if res.ImagesCompressed != 1 {
+		t.Fatalf("ImagesCompressed = %d, want 1", res.ImagesCompressed)
+	}
+
+	data, _ := zipEntries(t, zipPath)
+	out := data["art/badge.png"]
+	if len(out) >= len(orig) {
+		t.Fatalf("indexed png %d bytes, not smaller than %d", len(out), len(orig))
+	}
+	t.Logf("low-colour png: %d -> %d bytes", len(orig), len(out))
+
+	decoded, err := png.Decode(bytes.NewReader(out))
+	if err != nil {
+		t.Fatalf("stored png does not decode: %v", err)
+	}
+	if _, ok := decoded.(*image.Paletted); !ok {
+		t.Errorf("stored png decoded as %T, want *image.Paletted", decoded)
+	}
+	if !samePixels(decoded, src) {
+		t.Error("png pixels changed")
+	}
+}
+
+// TestPNGQuantisationLowersSize proves the libimagequant path: when the level
+// allows quantisation, the palette encoding beats the truecolour encoding.
+func TestPNGQuantisationLowersSize(t *testing.T) {
+	photo := noiseImage(256, 256)
+	cfg := settings{pngMinQuality: 1, pngMaxQuality: 95, pngDither: 0.8}
+
+	target := pngTarget(photo, cfg)
+	paletted, ok := target.(*image.Paletted)
+	if !ok {
+		t.Fatalf("pngTarget returned %T, want *image.Paletted", target)
+	}
+	if len(paletted.Palette) > 256 {
+		t.Errorf("palette holds %d colours, want at most 256", len(paletted.Palette))
+	}
+
+	truecolour := pngBytes(t, photo, png.BestCompression)
+	quantised := pngBytes(t, paletted, png.BestCompression)
+	t.Logf("png: truecolour=%d quantised=%d bytes", len(truecolour), len(quantised))
+	if len(quantised) >= len(truecolour) {
+		t.Fatalf("quantised png %d bytes not smaller than truecolour %d", len(quantised), len(truecolour))
+	}
+}
+
+// TestPNGKeepsQualityWhenQuantisationFails covers the quality floor: pure noise
+// cannot reach it, so the image keeps full colour and identical pixels.
+func TestPNGKeepsQualityWhenQuantisationFails(t *testing.T) {
+	src := noiseImage(192, 192)
+	orig := pngBytes(t, src, png.DefaultCompression)
+
+	root := filepath.Join(t.TempDir(), "noise")
+	mustWrite(t, filepath.Join(root, "grain.png"), orig)
+	zipPath := filepath.Join(t.TempDir(), "out.zip")
+	res, err := CompressFolder(root, zipPath, LevelBalanced, nil)
+	if err != nil {
+		t.Fatalf("CompressFolder: %v", err)
+	}
+	if res.ImagesInvalid != 0 || res.ImagesCompressed+res.ImagesKept != 1 {
+		t.Fatalf("invalid/compressed+kept = %d/%d, want 0/1", res.ImagesInvalid, res.ImagesCompressed+res.ImagesKept)
+	}
+
+	data, _ := zipEntries(t, zipPath)
+	decoded, err := png.Decode(bytes.NewReader(data["noise/grain.png"]))
+	if err != nil {
+		t.Fatalf("stored png does not decode: %v", err)
+	}
+	if _, ok := decoded.(*image.Paletted); ok {
+		t.Error("pure noise was quantised despite the quality floor")
+	}
+	if !samePixels(decoded, src) {
+		t.Error("png pixels changed")
+	}
+}
+
+func TestLosslessLevelKeepsJPEGBytes(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "lossless")
+	orig := jpegBytes(t, noiseImage(200, 200), 100)
+	mustWrite(t, filepath.Join(root, "photo.jpg"), orig)
+	mustWrite(t, filepath.Join(root, "logo.png"), pngBytes(t, gradientImage(64, 64), png.DefaultCompression))
+
+	zipPath := filepath.Join(t.TempDir(), "out.zip")
+	res, err := CompressFolder(root, zipPath, LevelLossless, nil)
+	if err != nil {
+		t.Fatalf("CompressFolder: %v", err)
+	}
+	if res.ImagesKept != 1 || res.ImagesCompressed != 1 {
+		t.Fatalf("kept/compressed = %d/%d, want 1/1", res.ImagesKept, res.ImagesCompressed)
+	}
+
+	data, _ := zipEntries(t, zipPath)
+	if !bytes.Equal(data["lossless/photo.jpg"], orig) {
+		t.Error("lossless level modified the jpeg bytes")
+	}
+	decoded, err := png.Decode(bytes.NewReader(data["lossless/logo.png"]))
+	if err != nil {
+		t.Fatalf("stored png does not decode: %v", err)
+	}
+	if !samePixels(decoded, gradientImage(64, 64)) {
+		t.Error("lossless level changed png pixels")
+	}
+}
+
+func TestUnknownLevelRejected(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, "a.txt"), []byte("x"))
+	if _, err := CompressFolder(dir, filepath.Join(t.TempDir(), "out.zip"), Level("extreme"), nil); err == nil {
+		t.Error("unknown level accepted")
+	}
+}
+
+func TestPNGManyColoursStayTruecolour(t *testing.T) {
+	src := gradientImage(128, 128) // far more than 256 distinct colours
+	if _, ok := pngPaletted(src); ok {
+		t.Fatal("pngPaletted accepted an image with thousands of colours")
+	}
+	root := filepath.Join(t.TempDir(), "many")
+	mustWrite(t, filepath.Join(root, "photo.png"), pngBytes(t, src, png.DefaultCompression))
+
+	zipPath := filepath.Join(t.TempDir(), "out.zip")
+	if _, err := CompressFolder(root, zipPath, LevelLossless, nil); err != nil {
+		t.Fatalf("CompressFolder: %v", err)
+	}
+	data, _ := zipEntries(t, zipPath)
+	decoded, err := png.Decode(bytes.NewReader(data["many/photo.png"]))
+	if err != nil {
+		t.Fatalf("stored png does not decode: %v", err)
+	}
+	if _, ok := decoded.(*image.Paletted); ok {
+		t.Error("many-colour png was quantised to a palette")
+	}
+	if !samePixels(decoded, src) {
+		t.Error("png pixels changed")
+	}
+}
+
 func TestTIFFRecompressed(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "tiffs")
 	orig := tiffBytes(t, gradientImage(400, 400))
 	mustWrite(t, filepath.Join(root, "scan.tif"), orig)
 
 	zipPath := filepath.Join(t.TempDir(), "out.zip")
-	res, err := CompressFolder(root, zipPath, nil)
+	res, err := CompressFolder(root, zipPath, LevelBalanced, nil)
 	if err != nil {
 		t.Fatalf("CompressFolder: %v", err)
 	}
@@ -416,7 +583,7 @@ func TestTIFFMultiPageKept(t *testing.T) {
 
 	mustWrite(t, filepath.Join(root, "multi.tif"), multi)
 	zipPath := filepath.Join(t.TempDir(), "out.zip")
-	res, err := CompressFolder(root, zipPath, nil)
+	res, err := CompressFolder(root, zipPath, LevelBalanced, nil)
 	if err != nil {
 		t.Fatalf("CompressFolder: %v", err)
 	}
@@ -434,7 +601,7 @@ func TestGIFStaysDecodable(t *testing.T) {
 	mustWrite(t, filepath.Join(root, "one.gif"), gifBytes(t, palettedFrame(24, 24, 90)))
 
 	zipPath := filepath.Join(t.TempDir(), "out.zip")
-	if _, err := CompressFolder(root, zipPath, nil); err != nil {
+	if _, err := CompressFolder(root, zipPath, LevelBalanced, nil); err != nil {
 		t.Fatalf("CompressFolder: %v", err)
 	}
 	data, _ := zipEntries(t, zipPath)
@@ -468,7 +635,7 @@ func TestJPEGOrientationApplied(t *testing.T) {
 	mustWrite(t, filepath.Join(root, "plain.jpg"), base)
 
 	zipPath := filepath.Join(t.TempDir(), "out.zip")
-	if _, err := CompressFolder(root, zipPath, nil); err != nil {
+	if _, err := CompressFolder(root, zipPath, LevelBalanced, nil); err != nil {
 		t.Fatalf("CompressFolder: %v", err)
 	}
 	data, _ := zipEntries(t, zipPath)
@@ -504,7 +671,7 @@ func TestCompressFolderProgress(t *testing.T) {
 	expected := countTreeEntries(t, root)
 	var calls []progressCall
 	zipPath := filepath.Join(t.TempDir(), "out.zip")
-	if _, err := CompressFolder(root, zipPath, func(done, total int, current string) {
+	if _, err := CompressFolder(root, zipPath, LevelBalanced, func(done, total int, current string) {
 		calls = append(calls, progressCall{done, total, current})
 	}); err != nil {
 		t.Fatalf("CompressFolder: %v", err)
@@ -534,13 +701,13 @@ func TestCompressFolderRejectsBadSource(t *testing.T) {
 	zipPath := filepath.Join(t.TempDir(), "out.zip")
 	mustWrite(t, filepath.Join(dir, "a.txt"), []byte("x"))
 
-	if _, err := CompressFolder(filepath.Join(dir, "a.txt"), zipPath, nil); err == nil {
+	if _, err := CompressFolder(filepath.Join(dir, "a.txt"), zipPath, LevelBalanced, nil); err == nil {
 		t.Error("regular file accepted as source")
 	}
-	if _, err := CompressFolder(filepath.Join(dir, "missing"), zipPath, nil); err == nil {
+	if _, err := CompressFolder(filepath.Join(dir, "missing"), zipPath, LevelBalanced, nil); err == nil {
 		t.Error("missing directory accepted as source")
 	}
-	if _, err := CompressFolder("/", zipPath, nil); err == nil {
+	if _, err := CompressFolder("/", zipPath, LevelBalanced, nil); err == nil {
 		t.Error("filesystem root accepted as source")
 	}
 }
@@ -560,6 +727,80 @@ func TestTIFFPageCount(t *testing.T) {
 	} {
 		if got := tiffPageCount(data); got != 0 {
 			t.Errorf("%s: pages = %d, want 0", name, got)
+		}
+	}
+}
+
+// TestCJPEGBinaryUsed proves the mozjpeg path runs whenever a cjpeg binary is
+// present: the stub copies a ready-made JPEG to stdout, so the stored bytes
+// must match that payload instead of a standard-library encoding.
+func TestCJPEGBinaryUsed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub cjpeg is a shell script")
+	}
+	stubDir := t.TempDir()
+	stubJPEG := jpegBytes(t, gradientImage(8, 8), 30)
+	mustWrite(t, filepath.Join(stubDir, "payload.jpg"), stubJPEG)
+
+	script := "#!/bin/sh\ncat > /dev/null\nexec cat \"$(dirname \"$0\")/payload.jpg\"\n"
+	if err := os.WriteFile(filepath.Join(stubDir, "cjpeg"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write stub cjpeg: %v", err)
+	}
+	t.Setenv(cjpegEnv, stubDir)
+
+	root := filepath.Join(t.TempDir(), "stub")
+	mustWrite(t, filepath.Join(root, "photo.jpg"), jpegBytes(t, noiseImage(160, 160), 100))
+	zipPath := filepath.Join(t.TempDir(), "out.zip")
+	if _, err := CompressFolder(root, zipPath, LevelBalanced, nil); err != nil {
+		t.Fatalf("CompressFolder: %v", err)
+	}
+
+	data, _ := zipEntries(t, zipPath)
+	if !bytes.Equal(data["stub/photo.jpg"], stubJPEG) {
+		t.Error("stored jpeg came from the standard library, not from cjpeg")
+	}
+}
+
+func TestCJPEGFallsBackToStdlib(t *testing.T) {
+	t.Setenv(cjpegEnv, filepath.Join(t.TempDir(), "missing"))
+	t.Setenv("PATH", "")
+
+	root := filepath.Join(t.TempDir(), "fallback")
+	orig := jpegBytes(t, noiseImage(160, 160), 100)
+	mustWrite(t, filepath.Join(root, "photo.jpg"), orig)
+
+	zipPath := filepath.Join(t.TempDir(), "out.zip")
+	res, err := CompressFolder(root, zipPath, LevelBalanced, nil)
+	if err != nil {
+		t.Fatalf("CompressFolder: %v", err)
+	}
+	if res.ImagesCompressed != 1 {
+		t.Fatalf("ImagesCompressed = %d, want 1", res.ImagesCompressed)
+	}
+
+	data, _ := zipEntries(t, zipPath)
+	out := data["fallback/photo.jpg"]
+	if bytes.Equal(out, orig) {
+		t.Fatal("stored jpeg is the original; no encoder ran")
+	}
+	if _, err := jpeg.Decode(bytes.NewReader(out)); err != nil {
+		t.Fatalf("stored jpeg does not decode: %v", err)
+	}
+}
+
+// TestCJEGPDirPrefersShippedBinary covers the lookup order: an explicit env
+// directory wins, then a cjpeg next to the executable, otherwise PATH.
+func TestCJPEGDirLookup(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(cjpegEnv, dir)
+	if got := cjpegDir(); got != dir {
+		t.Errorf("cjpegDir() = %q, want %q", got, dir)
+	}
+	t.Setenv(cjpegEnv, "")
+	// The test binary has no cjpeg beside it, so the lookup falls back to PATH.
+	if got := cjpegDir(); got != "" {
+		if _, err := os.Stat(filepath.Join(got, "cjpeg")); err != nil {
+			t.Errorf("cjpegDir() = %q without a cjpeg binary", got)
 		}
 	}
 }
