@@ -18,55 +18,19 @@ import (
 )
 
 const (
-	appID            = "io.github.khoandev.themecompressor"
-	windowTitle      = "Theme Compressor"
-	presetPreference = "compressionPreset"
+	appID       = "io.github.khoandev.themecompressor"
+	windowTitle = "Theme Compressor"
 )
 
-type preset struct {
-	key     string
-	label   string
-	quality int
-}
-
-var presets = []preset{
-	{key: "light", label: "Nhẹ — JPEG chất lượng 90", quality: 90},
-	{key: "balanced", label: "Cân bằng — khuyến nghị (JPEG 80)", quality: 80},
-	{key: "strong", label: "Mạnh — JPEG chất lượng 60", quality: 60},
-}
-
-func defaultPreset() preset { return presets[1] }
-
-func presetByKey(key string) preset {
-	for _, p := range presets {
-		if p.key == key {
-			return p
-		}
-	}
-	return defaultPreset()
-}
-
-func presetLabels() []string {
-	labels := make([]string, len(presets))
-	for i, p := range presets {
-		labels[i] = p.label
-	}
-	return labels
-}
-
 type compressorUI struct {
-	win   fyne.Window
-	prefs fyne.Preferences
-
+	win     fyne.Window
 	content fyne.CanvasObject
-	current preset
 
 	folder  string
 	tempZip string
 	running bool
 	saving  bool
 
-	presetSelect *widget.Select
 	folderLabel  *widget.Label
 	browseButton *widget.Button
 	startButton  *widget.Button
@@ -78,7 +42,7 @@ type compressorUI struct {
 
 func run(a fyne.App) {
 	win := a.NewWindow(windowTitle)
-	u := newCompressorUI(win, a.Preferences())
+	u := newCompressorUI(win)
 	win.SetContent(u.content)
 	win.Resize(fyne.NewSize(760, 620))
 	win.CenterOnScreen()
@@ -89,9 +53,8 @@ func run(a fyne.App) {
 	win.ShowAndRun()
 }
 
-func newCompressorUI(win fyne.Window, prefs fyne.Preferences) *compressorUI {
-	u := &compressorUI{win: win, prefs: prefs}
-	u.current = presetByKey(prefs.StringWithFallback(presetPreference, defaultPreset().key))
+func newCompressorUI(win fyne.Window) *compressorUI {
+	u := &compressorUI{win: win}
 
 	title := widget.NewLabelWithStyle("Nén ảnh trong thư mục", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 
@@ -104,13 +67,7 @@ func newCompressorUI(win fyne.Window, prefs fyne.Preferences) *compressorUI {
 	u.browseButton = widget.NewButton("Chọn thư mục", u.onBrowse)
 	folderRow := container.NewBorder(nil, nil, nil, u.browseButton, u.folderLabel)
 
-	modeLabel := widget.NewLabel("Mức nén")
-
-	u.presetSelect = widget.NewSelect(presetLabels(), nil)
-	u.presetSelect.SetSelected(u.current.label)
-	u.presetSelect.OnChanged = u.onPresetChanged
-
-	note := widget.NewLabel("JPEG được mã hóa lại (không giữ EXIF). PNG được nén không mất dữ liệu. Các định dạng khác giữ nguyên.")
+	note := widget.NewLabel("Tự động cân bằng mức nén riêng cho từng định dạng: JPEG, PNG, WebP, GIF, TIFF, BMP. Định dạng khác và tệp không phải ảnh được giữ nguyên.")
 	note.Wrapping = fyne.TextWrapWord
 
 	u.startButton = widget.NewButton("Bắt đầu nén", u.onStart)
@@ -130,8 +87,6 @@ func newCompressorUI(win fyne.Window, prefs fyne.Preferences) *compressorUI {
 		help,
 		folderRow,
 		widget.NewSeparator(),
-		modeLabel,
-		u.presetSelect,
 		note,
 		widget.NewSeparator(),
 		u.startButton,
@@ -151,10 +106,8 @@ func (u *compressorUI) refreshControls() {
 
 	if busy {
 		u.browseButton.Disable()
-		u.presetSelect.Disable()
 	} else {
 		u.browseButton.Enable()
-		u.presetSelect.Enable()
 	}
 
 	if !busy && u.folder != "" {
@@ -167,16 +120,6 @@ func (u *compressorUI) refreshControls() {
 		u.saveButton.Enable()
 	} else {
 		u.saveButton.Disable()
-	}
-}
-
-func (u *compressorUI) onPresetChanged(label string) {
-	for _, p := range presets {
-		if p.label == label {
-			u.current = p
-			u.prefs.SetString(presetPreference, p.key)
-			return
-		}
 	}
 }
 
@@ -246,7 +189,6 @@ func (u *compressorUI) onStart() {
 	tmp.Close()
 
 	folder := u.folder
-	quality := u.current.quality
 	u.tempZip = ""
 	u.running = true
 	u.refreshControls()
@@ -255,7 +197,7 @@ func (u *compressorUI) onStart() {
 	u.progress.SetValue(0)
 
 	go func() {
-		res, runErr := compressor.CompressFolder(folder, tempPath, quality, func(done, total int, current string) {
+		res, runErr := compressor.CompressFolder(folder, tempPath, func(done, total int, current string) {
 			fyne.Do(func() {
 				if total > 0 {
 					u.progress.SetValue(float64(done) / float64(total))

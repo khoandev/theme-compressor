@@ -1,11 +1,13 @@
-// Package compressor recompresses JPEG and PNG images inside a folder and
-// writes the complete directory tree to a ZIP archive.
+// Package compressor recompresses the images inside a folder and writes the
+// complete directory tree to a ZIP archive.
 package compressor
 
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/binary"
 	"fmt"
+	"image/gif"
 	"image/jpeg"
 	"image/png"
 	"io"
@@ -13,7 +15,30 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/HugoSmits86/nativewebp"
+	"github.com/disintegration/imaging"
+	"golang.org/x/image/bmp"
+	"golang.org/x/image/tiff"
+	"golang.org/x/image/webp"
 )
+
+// jpegQuality is the balanced re-encode quality used for photographic JPEG data.
+const jpegQuality = 82
+
+// imageExtensions lists the formats the compressor decodes and re-encodes.
+var imageExtensions = map[string]bool{
+	".jpg":  true,
+	".jpeg": true,
+	".jfif": true,
+	".jpe":  true,
+	".png":  true,
+	".webp": true,
+	".gif":  true,
+	".tif":  true,
+	".tiff": true,
+	".bmp":  true,
+}
 
 // Result summarises one compression run.
 type Result struct {
@@ -35,19 +60,18 @@ type entry struct {
 	info fs.FileInfo
 }
 
-// CompressFolder recompresses the supported images below srcDir and writes the
-// whole tree, including empty directories and symlinks, to destZip. The source
-// tree is never modified. jpegQuality selects the JPEG encoder quality.
+// CompressFolder recompresses the images below srcDir and writes the whole tree,
+// including empty directories and symlinks, to destZip. Every format gets the
+// balanced settings of its own encoder; files that cannot shrink are stored
+// with their original bytes, and non-image files are copied unchanged. The
+// source tree is never modified.
 //
 // progress is called once with (0,total,"") after scanning, then after every
 // processed archive entry with done 1..total and current = path relative to
 // srcDir ("." for the root). It may be nil and is called from the caller's
 // goroutine.
-func CompressFolder(srcDir, destZip string, jpegQuality int, progress func(done, total int, current string)) (Result, error) {
+func CompressFolder(srcDir, destZip string, progress func(done, total int, current string)) (Result, error) {
 	var res Result
-	if jpegQuality < 1 || jpegQuality > 100 {
-		return res, fmt.Errorf("compressor: jpeg quality %d out of range 1-100", jpegQuality)
-	}
 
 	absSrc, err := filepath.Abs(filepath.Clean(srcDir))
 	if err != nil {
@@ -94,7 +118,7 @@ func CompressFolder(srcDir, destZip string, jpegQuality int, progress func(done,
 		progress(0, total, "")
 	}
 	for i, e := range entries {
-		if err := writeEntry(zw, rootName, e, jpegQuality, &res); err != nil {
+		if err := writeEntry(zw, rootName, e, &res); err != nil {
 			zw.Close()
 			return res, err
 		}
@@ -142,7 +166,7 @@ func scan(root string) ([]entry, error) {
 	return entries, nil
 }
 
-func writeEntry(zw *zip.Writer, rootName string, e entry, jpegQuality int, res *Result) error {
+func writeEntry(zw *zip.Writer, rootName string, e entry, res *Result) error {
 	name := rootName
 	if e.rel != "." {
 		name = rootName + "/" + e.rel
@@ -159,8 +183,8 @@ func writeEntry(zw *zip.Writer, rootName string, e entry, jpegQuality int, res *
 		}
 		res.Symlinks++
 		return writeBytesEntry(zw, name, e.info, zip.Store, []byte(target))
-	case mode.IsRegular() && isSupportedImage(e.abs):
-		return writeImage(zw, name, e.abs, e.info, jpegQuality, res)
+	case mode.IsRegular() && imageExtensions[strings.ToLower(filepath.Ext(e.abs))]:
+		return writeImage(zw, name, e.abs, e.info, res)
 	case mode.IsRegular():
 		res.FilesCopied++
 		return writeFile(zw, name, e.abs)
@@ -225,7 +249,7 @@ func writeFile(zw *zip.Writer, name, abs string) error {
 
 // writeImage re-encodes a supported image and falls back to the original bytes
 // whenever the new encoding is not strictly smaller or fails.
-func writeImage(zw *zip.Writer, name, abs string, info fs.FileInfo, jpegQuality int, res *Result) error {
+func writeImage(zw *zip.Writer, name, abs string, info fs.FileInfo, res *Result) error {
 	orig, err := os.ReadFile(abs)
 	if err != nil {
 		return fmt.Errorf("compressor: read image %q: %w", abs, err)
@@ -233,11 +257,11 @@ func writeImage(zw *zip.Writer, name, abs string, info fs.FileInfo, jpegQuality 
 	res.ImageBytesBefore += int64(len(orig))
 
 	payload := orig
-	encoded, ok := reencode(orig, abs, jpegQuality)
+	encoded, reencoded, valid := encodeImage(orig, strings.ToLower(filepath.Ext(abs)))
 	switch {
-	case !ok:
+	case !valid:
 		res.ImagesInvalid++
-	case len(encoded) < len(orig):
+	case reencoded && len(encoded) < len(orig):
 		res.ImagesCompressed++
 		payload = encoded
 	default:
@@ -248,41 +272,121 @@ func writeImage(zw *zip.Writer, name, abs string, info fs.FileInfo, jpegQuality 
 	return writeBytesEntry(zw, name, info, zip.Store, payload)
 }
 
-// reencode decodes data using the codec implied by the file extension and
-// returns the re-encoded bytes. ok is false on any decode or encode failure.
-func reencode(data []byte, abs string, jpegQuality int) ([]byte, bool) {
-	ext := strings.ToLower(filepath.Ext(abs))
+// encodeImage re-encodes an image with the balanced settings of its own format.
+// reencoded reports whether payload holds a fresh encoding; valid reports
+// whether the source decoded at all. Formats whose encoders cannot beat the
+// source (or would lose data) are validated and left with their original bytes.
+func encodeImage(data []byte, ext string) (payload []byte, reencoded, valid bool) {
 	var buf bytes.Buffer
+	src := bytes.NewReader(data)
 
 	switch ext {
-	case ".png":
-		img, err := png.Decode(bytes.NewReader(data))
+	case ".jpg", ".jpeg", ".jfif", ".jpe":
+		// AutoOrientation bakes the EXIF rotation into the pixels.
+		img, err := imaging.Decode(src, imaging.AutoOrientation(true))
 		if err != nil {
-			return nil, false
+			return nil, false, false
+		}
+		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: jpegQuality}); err != nil {
+			return nil, false, false
+		}
+
+	case ".png":
+		img, err := png.Decode(src)
+		if err != nil {
+			return nil, false, false
 		}
 		enc := png.Encoder{CompressionLevel: png.BestCompression}
 		if err := enc.Encode(&buf, img); err != nil {
-			return nil, false
+			return nil, false, false
 		}
-	default:
-		img, err := jpeg.Decode(bytes.NewReader(data))
+
+	case ".webp":
+		img, err := webp.Decode(src)
 		if err != nil {
-			return nil, false
+			return nil, false, false
 		}
-		if o := readJPEGOrientation(data); o != 1 {
-			img = orient(img, o)
+		opts := nativewebp.Options{CompressionLevel: nativewebp.BestCompression}
+		if err := nativewebp.Encode(&buf, img, &opts); err != nil {
+			return nil, false, false
 		}
-		if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: jpegQuality}); err != nil {
-			return nil, false
+
+	case ".gif":
+		// EncodeAll keeps every frame, delay and palette: still images and
+		// animations both survive the round trip.
+		g, err := gif.DecodeAll(src)
+		if err != nil {
+			return nil, false, false
 		}
+		if err := gif.EncodeAll(&buf, g); err != nil {
+			return nil, false, false
+		}
+
+	case ".tif", ".tiff":
+		if tiffPageCount(data) != 1 {
+			// A single-page encoder would drop the remaining pages; validate and
+			// keep the original instead.
+			if _, err := tiff.Decode(src); err != nil {
+				return nil, false, false
+			}
+			return nil, false, true
+		}
+		img, err := tiff.Decode(src)
+		if err != nil {
+			return nil, false, false
+		}
+		opts := tiff.Options{Compression: tiff.Deflate, Predictor: true}
+		if err := tiff.Encode(&buf, img, &opts); err != nil {
+			return nil, false, false
+		}
+
+	case ".bmp":
+		if _, err := bmp.Decode(src); err != nil {
+			return nil, false, false
+		}
+		// BMP keeps pixels uncompressed, so re-encoding cannot shrink the file
+		// and the encoder drops alpha; keep the original bytes.
+		return nil, false, true
+
+	default:
+		return nil, false, false
 	}
-	return buf.Bytes(), true
+
+	return buf.Bytes(), true, true
 }
 
-func isSupportedImage(p string) bool {
-	switch strings.ToLower(filepath.Ext(p)) {
-	case ".jpg", ".jpeg", ".jfif", ".png":
-		return true
+// tiffPageCount reports how many IFDs (pages) a TIFF file declares, or 0 when
+// the header is malformed or uses a layout this walker does not understand.
+func tiffPageCount(data []byte) int {
+	if len(data) < 8 {
+		return 0
 	}
-	return false
+	var order binary.ByteOrder
+	switch string(data[:2]) {
+	case "II":
+		order = binary.LittleEndian
+	case "MM":
+		order = binary.BigEndian
+	default:
+		return 0
+	}
+	if order.Uint16(data[2:4]) != 42 {
+		return 0
+	}
+
+	off := int(order.Uint32(data[4:8]))
+	pages := 0
+	for off != 0 {
+		if pages == 256 || off < 0 || off+2 > len(data) {
+			return 0
+		}
+		entries := int(order.Uint16(data[off : off+2]))
+		next := off + 2 + entries*12
+		if next+4 > len(data) {
+			return 0
+		}
+		pages++
+		off = int(order.Uint32(data[next : next+4]))
+	}
+	return pages
 }
