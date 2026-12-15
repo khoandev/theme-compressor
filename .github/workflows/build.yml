@@ -130,7 +130,7 @@ jobs:
           $src = Join-Path $env:RUNNER_TEMP "mozjpeg-$env:MOZJPEG_VERSION"
           $build = Join-Path $env:RUNNER_TEMP 'mozjpeg-build'
           cmake -S $src -B $build -G Ninja `
-            '-DCMAKE_BUILD_TYPE=Release' '-DCMAKE_POLICY_VERSION_MINIMUM=3.5' `
+            '-DCMAKE_BUILD_TYPE=Release' '-DCMAKE_POLICY_VERSION_MINIMUM=3.15' `
             '-DPNG_SUPPORTED=0' '-DWITH_JAVA=0' '-DWITH_TURBOJPEG=0' `
             '-DENABLE_SHARED=0' '-DENABLE_STATIC=1' `
             '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded'
@@ -181,6 +181,9 @@ jobs:
           & (Join-Path $env:GITHUB_WORKSPACE 'dist\cjpeg.exe') -quality 80 -outfile (Join-Path $env:RUNNER_TEMP 'probe.jpg') (Join-Path $env:RUNNER_TEMP 'probe.ppm')
           Pop-Location
           if (-not (Test-Path (Join-Path $env:RUNNER_TEMP 'probe.jpg'))) { throw "cjpeg.exe did not encode" }
+          # The static runtime keeps cjpeg.exe free of a VC++ redistributable.
+          $deps = & dumpbin /dependents .\dist\cjpeg.exe | Out-String
+          if ($deps -match 'VCRUNTIME|MSVCP') { throw "cjpeg.exe depends on the MSVC runtime: $deps" }
           "dist contents:" | Out-Host
           Get-ChildItem dist | Format-Table Name, Length
         shell: pwsh
