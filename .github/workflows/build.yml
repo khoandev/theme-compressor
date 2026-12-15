@@ -43,7 +43,8 @@ jobs:
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_OSX_ARCHITECTURES="$arch" \
               -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-              -DPNG_SUPPORTED=0 -DWITH_JAVA=0 -DWITH_TURBOJPEG=0
+              -DPNG_SUPPORTED=0 -DWITH_JAVA=0 -DWITH_TURBOJPEG=0 \
+              -DENABLE_SHARED=0 -DENABLE_STATIC=1
             cmake --build "$RUNNER_TEMP/build-$arch" --config Release \
               --target cjpeg -j "$(sysctl -n hw.ncpu)"
           done
@@ -71,7 +72,16 @@ jobs:
             *arm64*x86_64*|*x86_64*arm64*) ;;
             *) echo "bundled cjpeg is not universal" >&2; exit 1 ;;
           esac
+          if otool -L ThemeCompressor.app/Contents/MacOS/cjpeg | grep -q libjpeg; then
+            echo "cjpeg still links a libjpeg dylib" >&2
+            otool -L ThemeCompressor.app/Contents/MacOS/cjpeg >&2
+            exit 1
+          fi
           ThemeCompressor.app/Contents/MacOS/cjpeg -version
+          printf 'P6\n1 1\n255\n\377\000\000' > "$RUNNER_TEMP/probe.ppm"
+          ( cd "$HOME" && "$GITHUB_WORKSPACE/ThemeCompressor.app/Contents/MacOS/cjpeg" \
+              -quality 80 -outfile "$RUNNER_TEMP/probe.jpg" "$RUNNER_TEMP/probe.ppm" )
+          test -s "$RUNNER_TEMP/probe.jpg"
           codesign --force --deep --sign - ThemeCompressor.app
           codesign --verify --deep --strict ThemeCompressor.app
           ditto -c -k --sequesterRsrc --keepParent ThemeCompressor.app theme-compressor-macos-universal.zip
@@ -121,6 +131,7 @@ jobs:
           cmake -S $src -B $build -G Ninja `
             '-DCMAKE_BUILD_TYPE=Release' '-DCMAKE_POLICY_VERSION_MINIMUM=3.5' `
             '-DPNG_SUPPORTED=0' '-DWITH_JAVA=0' '-DWITH_TURBOJPEG=0' `
+            '-DENABLE_SHARED=0' '-DENABLE_STATIC=1' `
             '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded'
           if ($LASTEXITCODE -ne 0) { throw "cmake configure failed with exit code $LASTEXITCODE" }
           cmake --build $build --config Release --target cjpeg
@@ -148,7 +159,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item ThemeCompressor.exe dist\
           Copy-Item (Join-Path $env:RUNNER_TEMP 'cjpeg.exe') dist\
-          Copy-Item (Join-Path $env:RUNNER_TEMP '*.dll') dist\
+          Get-ChildItem -Path $env:RUNNER_TEMP -Filter *.dll -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName dist\ -Force
+          }
           foreach ($dll in 'libwinpthread-1.dll', 'libgcc_s_seh-1.dll', 'libstdc++-6.dll') {
             $src = Join-Path $gccDir $dll
             if (Test-Path $src) {
@@ -162,6 +175,11 @@ jobs:
           if (-not (Test-Path 'dist\cjpeg.exe')) { throw "dist\cjpeg.exe missing" }
           & .\dist\cjpeg.exe -version
           if ($LASTEXITCODE -ne 0) { throw "bundled cjpeg.exe does not run" }
+          [IO.File]::WriteAllBytes((Join-Path $env:RUNNER_TEMP 'probe.ppm'), [byte[]](0x50,0x36,0x0A,0x31,0x20,0x31,0x0A,0x32,0x35,0x35,0x0A,0xFF,0x00,0x00))
+          Push-Location $env:RUNNER_TEMP
+          & (Join-Path $env:GITHUB_WORKSPACE 'dist\cjpeg.exe') -quality 80 -outfile (Join-Path $env:RUNNER_TEMP 'probe.jpg') (Join-Path $env:RUNNER_TEMP 'probe.ppm')
+          Pop-Location
+          if (-not (Test-Path (Join-Path $env:RUNNER_TEMP 'probe.jpg'))) { throw "cjpeg.exe did not encode" }
           "dist contents:" | Out-Host
           Get-ChildItem dist | Format-Table Name, Length
         shell: pwsh
