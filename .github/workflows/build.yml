@@ -36,14 +36,19 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/mozjpeg.tar.gz" \
             "https://github.com/mozilla/mozjpeg/archive/refs/tags/v$MOZJPEG_VERSION.tar.gz"
           tar -xzf "$RUNNER_TEMP/mozjpeg.tar.gz" -C "$RUNNER_TEMP"
-          cmake -S "$src" -B "$RUNNER_TEMP/mozjpeg-build" \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_OSX_ARCHITECTURES="x86_64;arm64" \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -DPNG_SUPPORTED=0 -DWITH_JAVA=0 -DWITH_TURBOJPEG=0
-          cmake --build "$RUNNER_TEMP/mozjpeg-build" --config Release \
-            --target cjpeg -j "$(sysctl -n hw.ncpu)"
-          cp "$RUNNER_TEMP/mozjpeg-build/cjpeg" "$RUNNER_TEMP/cjpeg"
+          # libjpeg-turbo cannot configure for several architectures at once, so
+          # build each slice and stitch them together for the universal app.
+          for arch in arm64 x86_64; do
+            cmake -S "$src" -B "$RUNNER_TEMP/build-$arch" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_OSX_ARCHITECTURES="$arch" \
+              -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+              -DPNG_SUPPORTED=0 -DWITH_JAVA=0 -DWITH_TURBOJPEG=0
+            cmake --build "$RUNNER_TEMP/build-$arch" --config Release \
+              --target cjpeg -j "$(sysctl -n hw.ncpu)"
+          done
+          lipo -create "$RUNNER_TEMP/build-arm64/cjpeg" "$RUNNER_TEMP/build-x86_64/cjpeg" \
+            -output "$RUNNER_TEMP/cjpeg"
           lipo -info "$RUNNER_TEMP/cjpeg"
           "$RUNNER_TEMP/cjpeg" -version
 
