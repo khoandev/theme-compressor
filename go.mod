@@ -5,7 +5,6 @@ go 1.26.0
 require (
 	fyne.io/fyne/v2 v2.8.4
 	github.com/HugoSmits86/nativewebp v1.3.0
-	github.com/WKBae/go-imagequant v0.0.0-20240130132230-cc794d005bb1
 	github.com/disintegration/imaging v1.6.2
 	github.com/nickalie/go-mozjpegbin v0.0.0-20260707140743-5a8a09b427d9
 	golang.org/x/image v0.49.0
