@@ -45,11 +45,12 @@ jobs:
               -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
               -DPNG_SUPPORTED=0 -DWITH_JAVA=0 -DWITH_TURBOJPEG=0 \
               -DENABLE_SHARED=0 -DENABLE_STATIC=1
+            # The static variant is the only one that ships without a dylib.
             cmake --build "$RUNNER_TEMP/build-$arch" --config Release \
-              --target cjpeg -j "$(sysctl -n hw.ncpu)"
+              --target cjpeg-static -j "$(sysctl -n hw.ncpu)"
           done
-          lipo -create "$RUNNER_TEMP/build-arm64/cjpeg" "$RUNNER_TEMP/build-x86_64/cjpeg" \
-            -output "$RUNNER_TEMP/cjpeg"
+          lipo -create "$RUNNER_TEMP/build-arm64/cjpeg-static" \
+            "$RUNNER_TEMP/build-x86_64/cjpeg-static" -output "$RUNNER_TEMP/cjpeg"
           archs="$(lipo -archs "$RUNNER_TEMP/cjpeg")"
           echo "cjpeg archs: $archs"
           case "$archs" in
@@ -134,9 +135,9 @@ jobs:
             '-DENABLE_SHARED=0' '-DENABLE_STATIC=1' `
             '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded'
           if ($LASTEXITCODE -ne 0) { throw "cmake configure failed with exit code $LASTEXITCODE" }
-          cmake --build $build --config Release --target cjpeg
+          cmake --build $build --config Release --target cjpeg-static
           if ($LASTEXITCODE -ne 0) { throw "cmake build failed with exit code $LASTEXITCODE" }
-          $exe = Get-ChildItem -Path $build -Recurse -Filter cjpeg.exe | Select-Object -First 1
+          $exe = Get-ChildItem -Path $build -Recurse -Filter cjpeg-static.exe | Select-Object -First 1
           if (-not $exe) { throw 'cjpeg.exe was not produced' }
           Copy-Item $exe.FullName (Join-Path $env:RUNNER_TEMP 'cjpeg.exe') -Force
           # cjpeg links jpeg62.dll; ship it beside the exe so Windows finds it.
