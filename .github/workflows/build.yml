@@ -49,7 +49,12 @@ jobs:
           done
           lipo -create "$RUNNER_TEMP/build-arm64/cjpeg" "$RUNNER_TEMP/build-x86_64/cjpeg" \
             -output "$RUNNER_TEMP/cjpeg"
-          lipo -info "$RUNNER_TEMP/cjpeg"
+          archs="$(lipo -archs "$RUNNER_TEMP/cjpeg")"
+          echo "cjpeg archs: $archs"
+          case "$archs" in
+            *arm64*x86_64*|*x86_64*arm64*) ;;
+            *) echo "cjpeg is not universal: $archs" >&2; exit 1 ;;
+          esac
           "$RUNNER_TEMP/cjpeg" -version
 
       - name: Package app
@@ -62,6 +67,10 @@ jobs:
           lipo -info ThemeCompressor.app/Contents/MacOS/theme-compressor
           cp "$RUNNER_TEMP/cjpeg" ThemeCompressor.app/Contents/MacOS/cjpeg
           chmod 755 ThemeCompressor.app/Contents/MacOS/cjpeg
+          case "$(lipo -archs ThemeCompressor.app/Contents/MacOS/cjpeg)" in
+            *arm64*x86_64*|*x86_64*arm64*) ;;
+            *) echo "bundled cjpeg is not universal" >&2; exit 1 ;;
+          esac
           ThemeCompressor.app/Contents/MacOS/cjpeg -version
           codesign --force --deep --sign - ThemeCompressor.app
           codesign --verify --deep --strict ThemeCompressor.app

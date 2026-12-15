@@ -20,7 +20,6 @@ import (
 	"strings"
 
 	"github.com/HugoSmits86/nativewebp"
-	"github.com/WKBae/go-imagequant"
 	"github.com/disintegration/imaging"
 	"github.com/nickalie/go-mozjpegbin"
 	"golang.org/x/image/bmp"
@@ -45,23 +44,18 @@ const (
 
 // settings holds the encoder knobs of one level.
 type settings struct {
-	jpegQuality   int // 0 disables lossy JPEG re-encoding
-	pngMinQuality int // libimagequant quality floor; 0 disables quantisation
-	pngMaxQuality int
-	pngDither     float32
+	jpegQuality int  // 0 keeps JPEG data untouched
+	pngPalette  bool // allow an adaptive 256-colour palette
+	pngDither   bool // dither the palette mapping instead of nearest colour
 }
 
 // levels maps each level to its encoder settings.
 var levels = map[Level]settings{
-	LevelHighQuality: {jpegQuality: 92, pngMinQuality: 85, pngMaxQuality: 100, pngDither: 1},
-	LevelBalanced:    {jpegQuality: 82, pngMinQuality: 70, pngMaxQuality: 95, pngDither: 0.8},
-	LevelStrong:      {jpegQuality: 72, pngMinQuality: 50, pngMaxQuality: 85, pngDither: 0.5},
+	LevelHighQuality: {jpegQuality: 92},
+	LevelBalanced:    {jpegQuality: 82, pngPalette: true, pngDither: true},
+	LevelStrong:      {jpegQuality: 72, pngPalette: true},
 	LevelLossless:    {},
 }
-
-// imagequantSpeed trades quantisation time for palette quality: 1 is the
-// slowest and best, 10 the fastest and worst.
-const imagequantSpeed = 4
 
 // cjpegEnv names a directory holding a cjpeg binary; it overrides the binary
 // shipped next to the executable, which is how release builds find mozjpeg.
@@ -406,9 +400,8 @@ func encodeImage(data []byte, ext string, cfg settings) (payload []byte, reencod
 }
 
 // pngTarget picks the smallest representation the level allows: an exact
-// palette when the image has at most 256 colours, a libimagequant palette when
-// quantisation still reaches the level's quality floor, and the decoded image
-// itself otherwise.
+// palette when the image holds at most 256 colours, an adaptive palette when
+// the level allows quantisation, and the decoded image itself otherwise.
 func pngTarget(img image.Image, cfg settings) image.Image {
 	if _, ok := img.(*image.Paletted); ok {
 		return img
@@ -416,20 +409,10 @@ func pngTarget(img image.Image, cfg settings) image.Image {
 	if paletted, ok := pngPaletted(img); ok {
 		return paletted
 	}
-	if cfg.pngMinQuality == 0 {
+	if !cfg.pngPalette {
 		return img
 	}
-	opts := imagequant.Options{
-		MinQuality:     cfg.pngMinQuality,
-		MaxQuality:     cfg.pngMaxQuality,
-		Speed:          imagequantSpeed,
-		DitheringLevel: cfg.pngDither,
-	}
-	quantised, err := imagequant.Quantize(img, &opts)
-	if err != nil {
-		return img
-	}
-	return quantised
+	return quantise(img, cfg.pngDither)
 }
 
 // encodeJPEG writes a JPEG with mozjpeg's cjpeg when a binary is available and

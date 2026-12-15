@@ -433,7 +433,7 @@ func TestPNGLowColourBecomesIndexed(t *testing.T) {
 // allows quantisation, the palette encoding beats the truecolour encoding.
 func TestPNGQuantisationLowersSize(t *testing.T) {
 	photo := noiseImage(256, 256)
-	cfg := settings{pngMinQuality: 1, pngMaxQuality: 95, pngDither: 0.8}
+	cfg := settings{pngPalette: true, pngDither: true}
 
 	target := pngTarget(photo, cfg)
 	paletted, ok := target.(*image.Paletted)
@@ -452,16 +452,16 @@ func TestPNGQuantisationLowersSize(t *testing.T) {
 	}
 }
 
-// TestPNGKeepsQualityWhenQuantisationFails covers the quality floor: pure noise
-// cannot reach it, so the image keeps full colour and identical pixels.
-func TestPNGKeepsQualityWhenQuantisationFails(t *testing.T) {
+// TestHighLevelKeepsPNGTrueColour covers the level gate: the high-quality level
+// never quantises, so the pixels survive untouched.
+func TestHighLevelKeepsPNGTrueColour(t *testing.T) {
 	src := noiseImage(192, 192)
 	orig := pngBytes(t, src, png.DefaultCompression)
 
 	root := filepath.Join(t.TempDir(), "noise")
 	mustWrite(t, filepath.Join(root, "grain.png"), orig)
 	zipPath := filepath.Join(t.TempDir(), "out.zip")
-	res, err := CompressFolder(root, zipPath, LevelBalanced, nil)
+	res, err := CompressFolder(root, zipPath, LevelHighQuality, nil)
 	if err != nil {
 		t.Fatalf("CompressFolder: %v", err)
 	}
@@ -475,7 +475,7 @@ func TestPNGKeepsQualityWhenQuantisationFails(t *testing.T) {
 		t.Fatalf("stored png does not decode: %v", err)
 	}
 	if _, ok := decoded.(*image.Paletted); ok {
-		t.Error("pure noise was quantised despite the quality floor")
+		t.Error("high-quality level quantised the png")
 	}
 	if !samePixels(decoded, src) {
 		t.Error("png pixels changed")
