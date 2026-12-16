@@ -77,8 +77,10 @@ var imageExtensions = map[string]bool{
 
 // isNinePatchPNG reports whether path names an Android nine-patch image:
 // "<name>.9.png" (or a bare "9.png"). Its one-pixel border encodes the
-// stretch and content regions, so re-encoding can corrupt those marker
-// pixels; nine-patch files are copied byte-for-byte instead.
+// stretch and content regions: marker pixels must stay opaque black and
+// corners transparent, or the platform rejects the patch. Nine-patch files
+// therefore only ever get a pixel-exact lossless re-encode (see
+// encodeNinePatchPNG), never quantisation.
 func isNinePatchPNG(path string) bool {
 	name := strings.ToLower(filepath.Base(path))
 	return name == "9.png" || strings.HasSuffix(name, ".9.png")
@@ -89,7 +91,7 @@ type Result struct {
 	ImagesCompressed int
 	ImagesKept       int // valid image kept because re-encoding was not smaller
 	ImagesInvalid    int // decode/encode failed; original copied
-	FilesCopied      int // regular non-image files and nine-patch PNGs (copied unchanged)
+	FilesCopied      int // regular non-image files
 	Symlinks         int
 	SpecialSkipped   int // sockets, FIFOs, devices
 	ImageBytesBefore int64
@@ -232,7 +234,7 @@ func writeEntry(zw *zip.Writer, rootName string, e entry, cfg settings, res *Res
 		}
 		res.Symlinks++
 		return writeBytesEntry(zw, name, e.info, zip.Store, []byte(target))
-	case mode.IsRegular() && !isNinePatchPNG(e.abs) && imageExtensions[strings.ToLower(filepath.Ext(e.abs))]:
+	case mode.IsRegular() && imageExtensions[strings.ToLower(filepath.Ext(e.abs))]:
 		return writeImage(zw, name, e.abs, e.info, cfg, res)
 	case mode.IsRegular():
 		res.FilesCopied++
@@ -306,7 +308,13 @@ func writeImage(zw *zip.Writer, name, abs string, info fs.FileInfo, cfg settings
 	res.ImageBytesBefore += int64(len(orig))
 
 	payload := orig
-	encoded, reencoded, valid := encodeImage(orig, strings.ToLower(filepath.Ext(abs)), cfg)
+	var encoded []byte
+	var reencoded, valid bool
+	if isNinePatchPNG(abs) {
+		encoded, reencoded, valid = encodeNinePatchPNG(orig)
+	} else {
+		encoded, reencoded, valid = encodeImage(orig, strings.ToLower(filepath.Ext(abs)), cfg)
+	}
 	switch {
 	case !valid:
 		res.ImagesInvalid++
@@ -406,6 +414,59 @@ func encodeImage(data []byte, ext string, cfg settings) (payload []byte, reencod
 	}
 
 	return buf.Bytes(), true, true
+}
+
+// encodeNinePatchPNG re-encodes a nine-patch PNG losslessly at best
+// compression, with no ancillary metadata chunks. It tries an exact palette
+// first and then the decoded image itself: a palette round trip can drop
+// the RGB of fully or partly transparent pixels, and a candidate is kept
+// only when every pixel — border markers included — decodes identical to
+// the source. When no candidate verifies, the original bytes are kept.
+// Sixteen-bit sources are validated and kept as-is.
+func encodeNinePatchPNG(data []byte) (payload []byte, reencoded, valid bool) {
+	img, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		return nil, false, false
+	}
+	switch img.(type) {
+	case *image.Gray16, *image.RGBA64, *image.NRGBA64:
+		return nil, false, true
+	}
+	candidates := []image.Image{img}
+	if paletted, ok := pngPaletted(img); ok {
+		candidates = append([]image.Image{paletted}, candidates...)
+	}
+	enc := png.Encoder{CompressionLevel: png.BestCompression}
+	for _, target := range candidates {
+		var buf bytes.Buffer
+		if err := enc.Encode(&buf, target); err != nil {
+			continue
+		}
+		decoded, err := png.Decode(bytes.NewReader(buf.Bytes()))
+		if err == nil && pixelsIdentical(img, decoded) {
+			return buf.Bytes(), true, true
+		}
+	}
+	return nil, false, true
+}
+
+// pixelsIdentical reports whether two images have the same bounds and the
+// same colour at every pixel.
+func pixelsIdentical(a, b image.Image) bool {
+	if a.Bounds() != b.Bounds() {
+		return false
+	}
+	bounds := a.Bounds()
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		for x := bounds.Min.X; x < bounds.Max.X; x++ {
+			ca := color.NRGBAModel.Convert(a.At(x, y)).(color.NRGBA)
+			cb := color.NRGBAModel.Convert(b.At(x, y)).(color.NRGBA)
+			if ca != cb {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // pngTarget picks the smallest representation the level allows: an exact

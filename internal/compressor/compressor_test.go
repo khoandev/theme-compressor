@@ -3,6 +3,8 @@ package compressor
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/binary"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/gif"
@@ -340,16 +342,112 @@ func TestCompressFolderPreservesTree(t *testing.T) {
 	}
 }
 
-// TestNinePatchPNGCopiedUnchanged proves *.9.png (and a bare 9.png) bypass
-// re-encoding byte-for-byte, while a regular PNG beside them still compresses.
-func TestNinePatchPNGCopiedUnchanged(t *testing.T) {
+// insertPNGTextChunk splices a tEXt chunk holding text just before the first
+// IDAT chunk, mimicking the metadata bloat found in themed nine-patch files.
+func insertPNGTextChunk(t *testing.T, data, text []byte) []byte {
+	t.Helper()
+	at := bytes.Index(data, []byte("IDAT"))
+	if at < 4 {
+		t.Fatalf("no IDAT chunk in %d-byte PNG", len(data))
+	}
+	chunk := make([]byte, 0, len(text)+12)
+	var word [4]byte
+	binary.BigEndian.PutUint32(word[:], uint32(len(text)))
+	chunk = append(chunk, word[:]...)
+	chunk = append(chunk, "tEXt"...)
+	chunk = append(chunk, text...)
+	binary.BigEndian.PutUint32(word[:], crc32.ChecksumIEEE(chunk[len(chunk)-len(text)-4:]))
+	chunk = append(chunk, word[:]...)
+	out := make([]byte, 0, len(data)+len(chunk))
+	out = append(out, data[:at-4]...)
+	out = append(out, chunk...)
+	return append(out, data[at-4:]...)
+}
+
+// assertValidNinePatch checks the border rules the platform enforces: corners
+// fully transparent, every other border pixel either transparent or opaque
+// black, and at least one stretch marker on the top and left edges.
+func assertValidNinePatch(t *testing.T, img image.Image) {
+	t.Helper()
+	b := img.Bounds()
+	if b.Dx() < 3 || b.Dy() < 3 {
+		t.Fatalf("nine-patch too small: %v", b)
+	}
+	px := func(x, y int) color.NRGBA {
+		return color.NRGBAModel.Convert(img.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
+	}
+	for _, c := range [][2]int{{0, 0}, {b.Dx() - 1, 0}, {0, b.Dy() - 1}, {b.Dx() - 1, b.Dy() - 1}} {
+		if got := px(c[0], c[1]); got.A != 0 {
+			t.Errorf("corner (%d,%d) alpha = %d, want 0", c[0], c[1], got.A)
+		}
+	}
+	top, left := 0, 0
+	check := func(x, y int) {
+		got := px(x, y)
+		if got.A == 0 {
+			return
+		}
+		if got != (color.NRGBA{A: 255}) {
+			t.Errorf("border pixel (%d,%d) = %v, want transparent or opaque black", x, y, got)
+		}
+	}
+	for x := 1; x < b.Dx()-1; x++ {
+		check(x, 0)
+		check(x, b.Dy()-1)
+		if px(x, 0).A == 255 {
+			top++
+		}
+	}
+	for y := 1; y < b.Dy()-1; y++ {
+		check(0, y)
+		check(b.Dx()-1, y)
+		if px(0, y).A == 255 {
+			left++
+		}
+	}
+	if top == 0 || left == 0 {
+		t.Errorf("stretch markers missing: top=%d left=%d, want both > 0", top, left)
+	}
+}
+
+// TestNinePatchSyntheticGradientStaysValid proves *.9.png (and a bare 9.png)
+// still compress — the encoder strips ancillary text chunks and re-encodes
+// at best compression — while every pixel, border markers included, survives
+// identical, so the stored file is still a valid nine-patch. The gradient
+// interior holds over 256 colours, so the balanced level would quantise a
+// regular PNG; a nine-patch must never take that path.
+func TestNinePatchSyntheticGradientStaysValid(t *testing.T) {
+	src := image.NewNRGBA(image.Rect(0, 0, 160, 160))
+	grad := gradientImage(160, 160)
+	for y := range 160 {
+		for x := range 160 {
+			src.SetNRGBA(x, y, color.NRGBAModel.Convert(grad.At(x, y)).(color.NRGBA))
+		}
+	}
+	black, clear := color.NRGBA{A: 255}, color.NRGBA{}
+	for i := range 160 {
+		src.SetNRGBA(i, 0, clear)
+		src.SetNRGBA(i, 159, clear)
+		src.SetNRGBA(0, i, clear)
+		src.SetNRGBA(159, i, clear)
+	}
+	for i := 10; i <= 50; i++ {
+		src.SetNRGBA(i, 0, black)
+		src.SetNRGBA(0, i, black)
+	}
+	for i := 20; i <= 120; i++ {
+		src.SetNRGBA(159, i, black)
+		src.SetNRGBA(i, 159, black)
+	}
+	assertValidNinePatch(t, src)
+
+	payload := insertPNGTextChunk(t, pngBytes(t, src, png.DefaultCompression), bytes.Repeat([]byte("x"), 900))
 	root := filepath.Join(t.TempDir(), "Theme")
-	payload := pngBytes(t, fourColourImage(96, 96), png.DefaultCompression)
 	names := []string{"button.9.png", "9.png", "ICON.9.PNG"}
 	for _, name := range names {
 		mustWrite(t, filepath.Join(root, name), payload)
 	}
-	mustWrite(t, filepath.Join(root, "normal.png"), payload)
+	mustWrite(t, filepath.Join(root, "normal.png"), pngBytes(t, fourColourImage(96, 96), png.DefaultCompression))
 
 	zipPath := filepath.Join(t.TempDir(), "out.zip")
 	res, err := CompressFolder(root, zipPath, LevelBalanced, nil)
@@ -358,15 +456,146 @@ func TestNinePatchPNGCopiedUnchanged(t *testing.T) {
 	}
 	data, _ := zipEntries(t, zipPath)
 	for _, name := range names {
-		if got := data["Theme/"+name]; !bytes.Equal(got, payload) {
-			t.Errorf("%s was re-encoded (%d bytes), want original %d bytes copied unchanged", name, len(got), len(payload))
+		stored, ok := data["Theme/"+name]
+		if !ok {
+			t.Errorf("entry %q missing from archive", name)
+			continue
+		}
+		if len(stored) >= len(payload) {
+			t.Errorf("%s stored %d bytes, want < original %d", name, len(stored), len(payload))
+		}
+		decoded, err := png.Decode(bytes.NewReader(stored))
+		if err != nil {
+			t.Errorf("%s does not decode after compression: %v", name, err)
+			continue
+		}
+		if !pixelsIdentical(src, decoded) {
+			t.Errorf("%s pixels changed by compression", name)
+		}
+		assertValidNinePatch(t, decoded)
+	}
+	if res.FilesCopied != 0 {
+		t.Errorf("FilesCopied = %d, want 0", res.FilesCopied)
+	}
+	if res.ImagesCompressed != len(names)+1 || res.ImagesKept != 0 || res.ImagesInvalid != 0 {
+		t.Errorf("compressed/kept/invalid = %d/%d/%d, want %d/0/0", res.ImagesCompressed, res.ImagesKept, res.ImagesInvalid, len(names)+1)
+	}
+}
+
+// stageTestdata copies the named testdata files into a fresh Theme tree and
+// compresses it at level, returning the stored ZIP entries by entry name.
+func stageTestdata(t *testing.T, level Level, rels ...string) map[string][]byte {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "Theme")
+	for _, rel := range rels {
+		data, err := os.ReadFile(filepath.Join("testdata", rel))
+		if err != nil {
+			t.Fatalf("read testdata %s: %v", rel, err)
+		}
+		mustWrite(t, filepath.Join(root, filepath.Base(rel)), data)
+	}
+	zipPath := filepath.Join(t.TempDir(), "out.zip")
+	if _, err := CompressFolder(root, zipPath, level, nil); err != nil {
+		t.Fatalf("CompressFolder(%s): %v", level, err)
+	}
+	data, _ := zipEntries(t, zipPath)
+	return data
+}
+
+func testdataNinePatchNames(t *testing.T) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join("testdata", "ninepatch"))
+	if err != nil {
+		t.Fatalf("read ninepatch testdata: %v", err)
+	}
+	var rels []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			rels = append(rels, "ninepatch/"+e.Name())
 		}
 	}
-	if res.FilesCopied != len(names) {
-		t.Errorf("FilesCopied = %d, want %d (nine-patch files)", res.FilesCopied, len(names))
+	if len(rels) == 0 {
+		t.Fatal("no nine-patch samples in testdata/ninepatch")
 	}
-	if res.ImagesCompressed != 1 || res.ImagesKept != 0 || res.ImagesInvalid != 0 {
-		t.Errorf("compressed/kept/invalid = %d/%d/%d, want 1/0/0 (only normal.png)", res.ImagesCompressed, res.ImagesKept, res.ImagesInvalid)
+	return rels
+}
+
+// TestNinePatchRealThemeFilesStayValid compresses real nine-patch files from
+// a shipped theme (testdata/ninepatch) at the palette-quantising levels and
+// proves each stored file is smaller, pixel-identical (border included) and
+// still a valid nine-patch.
+func TestNinePatchRealThemeFilesStayValid(t *testing.T) {
+	rels := testdataNinePatchNames(t)
+	for _, level := range []Level{LevelBalanced, LevelStrong} {
+		t.Run(string(level), func(t *testing.T) {
+			stored := stageTestdata(t, level, rels...)
+			for _, rel := range rels {
+				name := filepath.Base(rel)
+				origBytes, err := os.ReadFile(filepath.Join("testdata", rel))
+				if err != nil {
+					t.Fatalf("read %s: %v", rel, err)
+				}
+				got, ok := stored["Theme/"+name]
+				if !ok {
+					t.Errorf("%s missing from archive", name)
+					continue
+				}
+				if len(got) >= len(origBytes) {
+					t.Errorf("%s stored %d bytes, want < original %d", name, len(got), len(origBytes))
+				}
+				origImg, err := png.Decode(bytes.NewReader(origBytes))
+				if err != nil {
+					t.Fatalf("%s: decode original: %v", name, err)
+				}
+				gotImg, err := png.Decode(bytes.NewReader(got))
+				if err != nil {
+					t.Errorf("%s: decode stored: %v", name, err)
+					continue
+				}
+				if !pixelsIdentical(origImg, gotImg) {
+					t.Errorf("%s pixels changed by compression", name)
+				}
+				assertValidNinePatch(t, gotImg)
+			}
+		})
+	}
+}
+
+// TestRealThemeSamplesAllFormatsStayDecodable compresses real samples of
+// every image format the source theme ships — PNG, nine-patch PNG and JPEG
+// (the theme holds no GIF/WebP/TIFF/BMP; those are covered synthetically in
+// TestCompressFolderPreservesTree) — and proves each stored entry still
+// decodes at the original dimensions.
+func TestRealThemeSamplesAllFormatsStayDecodable(t *testing.T) {
+	rels := append([]string{"images/264.jpg", "images/font_clock.png"}, testdataNinePatchNames(t)...)
+	stored := stageTestdata(t, LevelBalanced, rels...)
+	for _, rel := range rels {
+		name := filepath.Base(rel)
+		origBytes, err := os.ReadFile(filepath.Join("testdata", rel))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		got, ok := stored["Theme/"+name]
+		if !ok {
+			t.Errorf("%s missing from archive", name)
+			continue
+		}
+		decode := png.Decode
+		if strings.HasSuffix(strings.ToLower(name), ".jpg") {
+			decode = jpeg.Decode
+		}
+		origImg, err := decode(bytes.NewReader(origBytes))
+		if err != nil {
+			t.Fatalf("%s: decode original: %v", name, err)
+		}
+		gotImg, err := decode(bytes.NewReader(got))
+		if err != nil {
+			t.Errorf("%s: stored file does not decode: %v", name, err)
+			continue
+		}
+		if gotImg.Bounds() != origImg.Bounds() {
+			t.Errorf("%s dimensions %v, want %v", name, gotImg.Bounds(), origImg.Bounds())
+		}
 	}
 }
 
