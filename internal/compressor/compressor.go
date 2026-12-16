@@ -75,12 +75,21 @@ var imageExtensions = map[string]bool{
 	".bmp":  true,
 }
 
+// isNinePatchPNG reports whether path names an Android nine-patch image:
+// "<name>.9.png" (or a bare "9.png"). Its one-pixel border encodes the
+// stretch and content regions, so re-encoding can corrupt those marker
+// pixels; nine-patch files are copied byte-for-byte instead.
+func isNinePatchPNG(path string) bool {
+	name := strings.ToLower(filepath.Base(path))
+	return name == "9.png" || strings.HasSuffix(name, ".9.png")
+}
+
 // Result summarises one compression run.
 type Result struct {
 	ImagesCompressed int
 	ImagesKept       int // valid image kept because re-encoding was not smaller
 	ImagesInvalid    int // decode/encode failed; original copied
-	FilesCopied      int // regular non-image files
+	FilesCopied      int // regular non-image files and nine-patch PNGs (copied unchanged)
 	Symlinks         int
 	SpecialSkipped   int // sockets, FIFOs, devices
 	ImageBytesBefore int64
@@ -223,7 +232,7 @@ func writeEntry(zw *zip.Writer, rootName string, e entry, cfg settings, res *Res
 		}
 		res.Symlinks++
 		return writeBytesEntry(zw, name, e.info, zip.Store, []byte(target))
-	case mode.IsRegular() && imageExtensions[strings.ToLower(filepath.Ext(e.abs))]:
+	case mode.IsRegular() && !isNinePatchPNG(e.abs) && imageExtensions[strings.ToLower(filepath.Ext(e.abs))]:
 		return writeImage(zw, name, e.abs, e.info, cfg, res)
 	case mode.IsRegular():
 		res.FilesCopied++

@@ -340,6 +340,36 @@ func TestCompressFolderPreservesTree(t *testing.T) {
 	}
 }
 
+// TestNinePatchPNGCopiedUnchanged proves *.9.png (and a bare 9.png) bypass
+// re-encoding byte-for-byte, while a regular PNG beside them still compresses.
+func TestNinePatchPNGCopiedUnchanged(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "Theme")
+	payload := pngBytes(t, fourColourImage(96, 96), png.DefaultCompression)
+	names := []string{"button.9.png", "9.png", "ICON.9.PNG"}
+	for _, name := range names {
+		mustWrite(t, filepath.Join(root, name), payload)
+	}
+	mustWrite(t, filepath.Join(root, "normal.png"), payload)
+
+	zipPath := filepath.Join(t.TempDir(), "out.zip")
+	res, err := CompressFolder(root, zipPath, LevelBalanced, nil)
+	if err != nil {
+		t.Fatalf("CompressFolder: %v", err)
+	}
+	data, _ := zipEntries(t, zipPath)
+	for _, name := range names {
+		if got := data["Theme/"+name]; !bytes.Equal(got, payload) {
+			t.Errorf("%s was re-encoded (%d bytes), want original %d bytes copied unchanged", name, len(got), len(payload))
+		}
+	}
+	if res.FilesCopied != len(names) {
+		t.Errorf("FilesCopied = %d, want %d (nine-patch files)", res.FilesCopied, len(names))
+	}
+	if res.ImagesCompressed != 1 || res.ImagesKept != 0 || res.ImagesInvalid != 0 {
+		t.Errorf("compressed/kept/invalid = %d/%d/%d, want 1/0/0 (only normal.png)", res.ImagesCompressed, res.ImagesKept, res.ImagesInvalid)
+	}
+}
+
 func TestJPEGRecompressesSmaller(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "jpgs")
 	orig := jpegBytes(t, noiseImage(400, 400), 100)
